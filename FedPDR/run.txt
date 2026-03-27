@@ -1,0 +1,4 @@
+python main.py --dataset mnist --partition dirichlet --alpha 0.5 --rounds 20 --num_clients 20 --malicious_ratio 0.2 --attack_type dba
+
+
+python main.py --dataset text --text_csv_path ./data/text_dataset.csv --rounds 10 --num_clients 10 --attack_type mpaf
