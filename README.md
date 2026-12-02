@@ -1,35 +1,26 @@
 # FedPDR
 
-The source code for the FedPDR defence method.
+Source code for **FedPDR: A Unified Robust Federated Learning Method for Poisonous Model Detection and Recovery** (IEEE TDSC).
 
-Comparison of exsiting attacks.
+## Repository layout
 
-## Preparation
+| Folder | Content |
+|---|---|
+| `FedPDR/` | PyTorch implementation of FedPDR, the evaluated attacks (Fang, MPAF, PoisonedFL, DBA, Scaling, ULF, DAPoisonedFL), and the experiment runner. See `FedPDR/README.md`. |
+| `Existing/` | MXNet code (based on the PoisonedFL release) used for the comparison of existing defenses. |
+| `scripts/` | Launch scripts for the `Existing/` baseline code. |
 
-Our code is based on MXNet. Requried package:
+## Quick start
 
-> + mxnet (should match the cuda version)
-> + numpy
-> + scikit-learn
-
-## Dataset
-The Cifar-10, FashionMNIST, MNIST datasets are available in MXNet Data.
-
-The purchase dataset is available at https://www.kaggle.com/c/acquire-valued-shoppers-challenge/data.
-
-The FEMNIST dataset is available at https://github.com/TalwalkarLab/leaf.
-
-## Run
-
-python main.py --dataset mnist --partition dirichlet --alpha 0.5 --rounds 20 --num_clients 20 --malicious_ratio 0.2 --attack_type dba
-
-python main.py --dataset text --text_csv_path ./data/text_dataset.csv --rounds 10 --num_clients 10 --attack_type mpaf
-
-
-## Usage
-For reproduction of the experiments, please refer to scripts.
-
-Example
+```bash
+cd FedPDR
+pip install -r requirements.txt
+python smoke_test.py                       # end-to-end check on synthetic data
+python main.py --dataset mnist --attack mpaf
+bash run_paper_experiments.sh              # all FedPDR experiments in the paper
 ```
-$ python test_agr.py --dataset FashionMNIST --gpu 0 --net cnn --niter 6000 --nworkers 1200 --nfake 240 --aggregation median --byz_type poisonedfl --sf 8 --local_epoch 1
-```
+
+## Datasets
+
+MNIST and CIFAR-10 are downloaded automatically by torchvision. The Purchase dataset is available at
+https://www.kaggle.com/c/acquire-valued-shoppers-challenge/data (place the processed file in `FedPDR/data/purchase/`).
