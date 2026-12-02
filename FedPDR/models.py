@@ -1,82 +1,59 @@
+"""Model architectures from Section 5.1.2 of the manuscript."""
 from __future__ import annotations
 
-from typing import Optional
-import torch
 import torch.nn as nn
 
 
-class SimpleCNN(nn.Module):
-    def __init__(self, in_channels: int = 1, num_classes: int = 10):
+class MnistCNN(nn.Module):
+    """Two 3x3 conv layers (30, 50 channels) + ReLU + 2x2 max-pool, FC-100, 10 classes."""
+
+    def __init__(self, num_classes: int = 10):
         super().__init__()
         self.features = nn.Sequential(
-            nn.Conv2d(in_channels, 32, 3, padding=1),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),
-            nn.Conv2d(32, 64, 3, padding=1),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),
+            nn.Conv2d(1, 30, 3), nn.ReLU(), nn.MaxPool2d(2),   # 28 -> 26 -> 13
+            nn.Conv2d(30, 50, 3), nn.ReLU(), nn.MaxPool2d(2),  # 13 -> 11 -> 5
         )
         self.classifier = nn.Sequential(
-            nn.Flatten(),
-            nn.LazyLinear(128),
-            nn.ReLU(inplace=True),
-            nn.Dropout(0.2),
-            nn.Linear(128, num_classes),
+            nn.Flatten(), nn.Linear(50 * 5 * 5, 100), nn.ReLU(), nn.Linear(100, num_classes)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x):
+        return self.classifier(self.features(x))  # softmax is applied inside the loss
+
+
+class CifarCNN(nn.Module):
+    """Two 3x3 conv layers (32, 64 channels) + ReLU + 2x2 max-pool, FC-512, 10 classes."""
+
+    def __init__(self, num_classes: int = 10):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),   # 32 -> 16
+            nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),  # 16 -> 8
+        )
+        self.classifier = nn.Sequential(
+            nn.Flatten(), nn.Linear(64 * 8 * 8, 512), nn.ReLU(), nn.Linear(512, num_classes)
+        )
+
+    def forward(self, x):
         return self.classifier(self.features(x))
 
 
-class TextClassifier(nn.Module):
-    def __init__(
-        self,
-        vocab_size: int,
-        num_classes: int,
-        embed_dim: int = 128,
-        hidden_dim: int = 128,
-        pad_idx: int = 0,
-        bidirectional: bool = True,
-    ):
+class PurchaseMLP(nn.Module):
+    """One hidden layer with 1,024 Tanh units (as in MPAF), 100 classes."""
+
+    def __init__(self, in_features: int = 600, num_classes: int = 100):
         super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=pad_idx)
-        self.encoder = nn.GRU(
-            input_size=embed_dim,
-            hidden_size=hidden_dim,
-            batch_first=True,
-            bidirectional=bidirectional,
-        )
-        out_dim = hidden_dim * (2 if bidirectional else 1)
-        self.classifier = nn.Sequential(
-            nn.Linear(out_dim, out_dim),
-            nn.ReLU(inplace=True),
-            nn.Dropout(0.2),
-            nn.Linear(out_dim, num_classes),
-        )
+        self.net = nn.Sequential(nn.Linear(in_features, 1024), nn.Tanh(), nn.Linear(1024, num_classes))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        emb = self.embedding(x)
-        _, h_n = self.encoder(emb)
-        if self.encoder.bidirectional:
-            h = torch.cat([h_n[-2], h_n[-1]], dim=-1)
-        else:
-            h = h_n[-1]
-        return self.classifier(h)
-
-
-class MLP(nn.Module):
-    def __init__(self, input_dim: int, num_classes: int, hidden_dim: int = 256):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(inplace=True),
-            nn.Dropout(0.2),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(inplace=True),
-            nn.Linear(hidden_dim, num_classes),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.dim() > 2:
-            x = x.view(x.size(0), -1)
+    def forward(self, x):
         return self.net(x)
+
+
+def build_model(dataset: str) -> nn.Module:
+    if dataset == "mnist":
+        return MnistCNN()
+    if dataset == "cifar10":
+        return CifarCNN()
+    if dataset == "purchase":
+        return PurchaseMLP()
+    raise ValueError(f"unknown dataset {dataset}")

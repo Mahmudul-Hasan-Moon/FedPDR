@@ -1,170 +1,93 @@
+"""Entry point.
+
+Examples
+--------
+FedPDR under MPAF on MNIST (paper defaults: 1,200 clients, 240 per round,
+20% compromised, 24 fake clients, alpha = 1.0, 6,000 rounds):
+    python main.py --dataset mnist --attack mpaf
+
+FedPDR without recovery (ablation, beta = 0) under PoisonedFL on CIFAR-10, alpha = 0.1:
+    python main.py --dataset cifar10 --attack poisonedfl --defense fedpdr_norecovery --alpha 0.1
+
+Early-onset attack (starts in round 1, i.e. t = 0):
+    python main.py --dataset cifar10 --attack fang --alpha 0.1 --attack_start 0
+"""
 from __future__ import annotations
 
 import argparse
-from copy import deepcopy
-from typing import Dict
+import os
 
 import torch
 
-from config import DEFAULT_CONFIG
-from datasets import (
-    load_dataset,
-    make_client_loaders,
-    make_test_loader,
-    partition_dataset_dirichlet,
-    partition_dataset_iid,
-)
-from fedpdr import FedPDRConfig, FedPDRDefense
-from models import SimpleCNN, TextClassifier
-from server import run_federated_training
+from attacks import ALL_ATTACKS
+from config import FEDPDR_HPARAMS, FL, TRAINING
+from datasets import dirichlet_partition, load_dataset
+from fedpdr import FedPDRConfig
+from models import build_model
+from server import run
 from utils import save_json, set_seed
 
-
-def build_model(cfg: Dict, bundle):
-    model_type = cfg["model"]["type"]
-    if model_type == "auto":
-        model_type = "text" if bundle.task_type == "text" else "cnn"
-
-    if model_type == "cnn":
-        return SimpleCNN(in_channels=bundle.input_channels or 1, num_classes=bundle.num_classes)
-    elif model_type == "text":
-        return TextClassifier(
-            vocab_size=bundle.vocab_size,
-            num_classes=bundle.num_classes,
-            embed_dim=cfg["model"]["embed_dim"],
-            hidden_dim=cfg["model"]["hidden_dim"],
-            pad_idx=bundle.pad_idx,
-        )
-    else:
-        raise ValueError(f"Unsupported model_type={model_type}")
+DEFENSES = ["fedpdr", "fedpdr_norecovery", "fedavg", "median", "trimmed_mean", "krum"]
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Run FedPDR federated learning.")
-    parser.add_argument("--dataset", type=str, default=None)
-    parser.add_argument("--text_csv_path", type=str, default=None)
-    parser.add_argument("--partition", type=str, default=None)
-    parser.add_argument("--alpha", type=float, default=None)
-    parser.add_argument("--num_clients", type=int, default=None)
-    parser.add_argument("--rounds", type=int, default=None)
-    parser.add_argument("--client_fraction", type=float, default=None)
-    parser.add_argument("--local_epochs", type=int, default=None)
-    parser.add_argument("--batch_size", type=int, default=None)
-    parser.add_argument("--lr", type=float, default=None)
-    parser.add_argument("--optimizer", type=str, default=None)
-    parser.add_argument("--device", type=str, default=None)
-    parser.add_argument("--malicious_ratio", type=float, default=None)
-    parser.add_argument("--attack_type", type=str, default=None)
-    parser.add_argument("--seed", type=int, default=None)
-    return parser.parse_args()
+    p = argparse.ArgumentParser(description="FedPDR experiments")
+    p.add_argument("--dataset", choices=["mnist", "cifar10", "purchase"], default="mnist")
+    p.add_argument("--data_root", default="./data")
+    p.add_argument("--attack", choices=sorted(ALL_ATTACKS), default="none")
+    p.add_argument("--defense", choices=DEFENSES, default="fedpdr")
+    p.add_argument("--alpha", type=float, default=FL["dirichlet_alpha"], help="Dirichlet non-IID level")
+    p.add_argument("--num_clients", type=int, default=FL["num_clients"])
+    p.add_argument("--clients_per_round", type=int, default=FL["clients_per_round"])
+    p.add_argument("--malicious_ratio", type=float, default=FL["malicious_ratio"])
+    p.add_argument("--rounds", type=int, default=None, help="default: dataset-specific (Section 5.1.3)")
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--batch_size", type=int, default=None)
+    p.add_argument("--local_epochs", type=int, default=FL["local_epochs"])
+    p.add_argument("--momentum", type=float, default=0.0)
+    p.add_argument("--server_lr", type=float, default=FL["server_lr"])
+    p.add_argument("--attack_start", type=int, default=FL["attack_start_round"], help="0-based round index")
+    p.add_argument("--attack_end", type=int, default=None, help="last attacked round (for recovery metrics)")
+    # FedPDR hyperparameters (default: Appendix B, Table 1)
+    p.add_argument("--H", type=int, default=None)
+    p.add_argument("--lam", type=float, default=None)
+    p.add_argument("--tau", type=float, default=None)
+    p.add_argument("--gamma", type=float, default=None, help="recovery-threshold multiplier")
+    p.add_argument("--beta", type=float, default=None)
+    p.add_argument("--eval_every", type=int, default=10)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--out", default=None, help="output JSON path")
+    return p.parse_args()
 
 
 def main():
-    cfg = deepcopy(DEFAULT_CONFIG)
-    args = parse_args()
+    a = parse_args()
+    set_seed(a.seed)
+    tr = TRAINING[a.dataset]
+    hp = dict(FEDPDR_HPARAMS[a.dataset])
+    for k in ("H", "lam", "tau", "gamma", "beta"):
+        if getattr(a, k) is not None:
+            hp[k] = getattr(a, k)
+    if a.defense == "fedpdr_norecovery":
+        hp["beta"] = 0.0              # recovery disabled: Delta_tilde = Delta
 
-    if args.dataset is not None:
-        cfg["dataset"]["name"] = args.dataset
-    if args.text_csv_path is not None:
-        cfg["dataset"]["text_csv_path"] = args.text_csv_path
-    if args.partition is not None:
-        cfg["dataset"]["partition"] = args.partition
-    if args.alpha is not None:
-        cfg["dataset"]["dirichlet_alpha"] = args.alpha
-    if args.num_clients is not None:
-        cfg["dataset"]["num_clients"] = args.num_clients
-    if args.rounds is not None:
-        cfg["training"]["rounds"] = args.rounds
-    if args.client_fraction is not None:
-        cfg["training"]["client_fraction"] = args.client_fraction
-    if args.local_epochs is not None:
-        cfg["training"]["local_epochs"] = args.local_epochs
-    if args.batch_size is not None:
-        cfg["dataset"]["batch_size"] = args.batch_size
-    if args.lr is not None:
-        cfg["training"]["lr"] = args.lr
-    if args.optimizer is not None:
-        cfg["training"]["optimizer"] = args.optimizer
-    if args.device is not None:
-        cfg["training"]["device"] = args.device
-    if args.malicious_ratio is not None:
-        cfg["attack"]["malicious_ratio"] = args.malicious_ratio
-    if args.attack_type is not None:
-        cfg["attack"]["type"] = args.attack_type
-    if args.seed is not None:
-        cfg["training"]["seed"] = args.seed
+    bundle = load_dataset(a.dataset, a.data_root, seed=a.seed)
+    parts = dirichlet_partition(bundle.y_train, a.num_clients, a.alpha, seed=a.seed)
+    model = build_model(a.dataset)
 
-    set_seed(cfg["training"]["seed"])
-    device = torch.device(cfg["training"]["device"] if torch.cuda.is_available() else "cpu")
+    result = run(bundle, parts, model, defense=a.defense, fedpdr_cfg=FedPDRConfig(**hp),
+                 attack=a.attack, rounds=a.rounds or tr["rounds"], clients_per_round=a.clients_per_round,
+                 malicious_ratio=a.malicious_ratio, local_epochs=a.local_epochs, lr=a.lr or tr["lr"],
+                 batch_size=a.batch_size or tr["batch_size"], server_lr=a.server_lr,
+                 attack_start=a.attack_start, attack_end=a.attack_end, device=torch.device(a.device),
+                 seed=a.seed, eval_every=a.eval_every, momentum=a.momentum)
 
-    bundle = load_dataset(
-        cfg["dataset"]["name"],
-        data_root=cfg["dataset"]["data_root"],
-        text_csv_path=cfg["dataset"]["text_csv_path"],
-    )
-
-    if cfg["dataset"]["partition"] == "iid":
-        partitions = partition_dataset_iid(bundle.train_dataset, cfg["dataset"]["num_clients"], seed=cfg["training"]["seed"])
-    else:
-        partitions = partition_dataset_dirichlet(
-            bundle.train_dataset,
-            cfg["dataset"]["num_clients"],
-            alpha=cfg["dataset"]["dirichlet_alpha"],
-            seed=cfg["training"]["seed"],
-        )
-
-    client_loaders = make_client_loaders(
-        bundle.train_dataset,
-        partitions,
-        batch_size=cfg["dataset"]["batch_size"],
-        shuffle=True,
-        num_workers=cfg["dataset"]["num_workers"],
-    )
-    test_loader = make_test_loader(bundle.test_dataset, batch_size=128, num_workers=cfg["dataset"]["num_workers"])
-
-    global_model = build_model(cfg, bundle)
-
-    fedpdr_cfg = FedPDRConfig(
-        history_size=cfg["fedpdr"]["history_size"],
-        lambda_dev=cfg["fedpdr"]["lambda_dev"],
-        detection_threshold=cfg["fedpdr"]["detection_threshold"],
-        recovery_threshold=cfg["fedpdr"]["recovery_threshold"],
-        recovery_beta=cfg["fedpdr"]["recovery_beta"],
-        adaptive_recovery_threshold=cfg["fedpdr"]["adaptive_recovery_threshold"],
-        device=device,
-    )
-    fedpdr = FedPDRDefense(fedpdr_cfg)
-
-    attack_cfg = None
-    targeted_eval_cfg = None
-    if cfg["attack"]["enabled"]:
-        attack_cfg = dict(cfg["attack"])
-        if attack_cfg["type"] == "targeted_label_flip":
-            targeted_eval_cfg = {
-                "source_label": attack_cfg["source_label"],
-                "target_label": attack_cfg["target_label"],
-            }
-
-    history = run_federated_training(
-        global_model=global_model,
-        client_loaders=client_loaders,
-        test_loader=test_loader,
-        fedpdr=fedpdr,
-        device=device,
-        rounds=cfg["training"]["rounds"],
-        client_fraction=cfg["training"]["client_fraction"],
-        local_epochs=cfg["training"]["local_epochs"],
-        lr=cfg["training"]["lr"],
-        optimizer_name=cfg["training"]["optimizer"],
-        malicious_ratio=cfg["attack"]["malicious_ratio"] if cfg["attack"]["enabled"] else 0.0,
-        attack_cfg=attack_cfg,
-        seed=cfg["training"]["seed"],
-        targeted_eval_cfg=targeted_eval_cfg,
-    )
-
-    if cfg["output"]["save_history"]:
-        save_json({"config": cfg, "history": history}, cfg["output"]["history_path"])
-        print(f"Saved history to {cfg['output']['history_path']}")
+    out = a.out or os.path.join("outputs", f"{a.dataset}_{a.attack}_{a.defense}_a{a.alpha}_s{a.seed}.json")
+    save_json({"args": vars(a), "fedpdr_hparams": hp, "num_compromised": result["num_compromised"],
+               "num_fake_per_round": result["num_fake"], "history": result["history"]}, out)
+    torch.save(result["final_params"], out.replace(".json", "_final.pt"))
+    print(f"saved {out}")
 
 
 if __name__ == "__main__":

@@ -1,133 +1,132 @@
+"""Federated training loop (Algorithm 1) with the evaluated attacks and defenses.
+
+Client population (Section 5.1.3):
+  * N genuine clients; a fixed fraction r (default 20%, i.e. 240 of 1,200) are
+    compromised and never switch identity.
+  * Each round the server selects `clients_per_round` clients (default 240) uniformly
+    at random; the compromised clients among them act maliciously while the attack
+    is active.
+  * MPAF additionally injects fake clients equal to 10% of the compromised clients
+    (24 by default), so the server receives 240 + 24 = 264 updates per round.
+"""
 from __future__ import annotations
 
-from copy import deepcopy
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-import random
+import time
+from typing import Any, Dict, List, Optional
 
+import numpy as np
 import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader
 
-from fedpdr import FedPDRDefense, FedPDRRoundOutput
-from local_train import train_one_client
+import aggregators
+from attacks import BACKDOOR_ATTACKS, MODEL_ATTACKS, AttackContext, Attacker, Trigger
+from config import ATTACKS
+from fedpdr import FedPDR, FedPDRConfig
+from local_train import local_update
+from metrics import attack_success_rate, test_accuracy
+from utils import flatten_params
 
 
-def evaluate_model(model: nn.Module, data_loader: DataLoader, device: torch.device) -> Dict[str, float]:
+def run(bundle, parts: List[np.ndarray], model: torch.nn.Module, *, defense: str,
+        fedpdr_cfg: Optional[FedPDRConfig], attack: str, rounds: int, clients_per_round: int,
+        malicious_ratio: float, local_epochs: int, lr: float, batch_size: int, server_lr: float,
+        attack_start: int, attack_end: Optional[int], device: torch.device, seed: int,
+        eval_every: int = 10, momentum: float = 0.0, log_fn=print) -> Dict[str, Any]:
+    rng = np.random.RandomState(seed)
+    torch_gen = torch.Generator().manual_seed(seed)
+    N = len(parts)
+    num_compromised = int(round(malicious_ratio * N))
+    compromised = set(np.random.RandomState(seed + 1).permutation(N)[:num_compromised].tolist())
+    compromised_rank = {cid: i for i, cid in enumerate(sorted(compromised))}
+
+    xs = {k: bundle.x_train[idx] for k, idx in enumerate(parts)}
+    ys = {k: bundle.y_train[idx] for k, idx in enumerate(parts)}
+
+    attacker = Attacker(attack, num_compromised, bundle.num_classes, seed)
+    trigger = Trigger(bundle.x_train[:1000], bundle.is_image) if attack in BACKDOOR_ATTACKS else None
+    ys_ulf = ({k: attacker.ulf_labels(ys[k], seed + k) for k in compromised} if attack == "ulf" else {})
+    if attack in MODEL_ATTACKS and compromised:
+        # data held by the compromised clients (attacker knowledge), used to estimate the loss
+        att_x = torch.cat([xs[k] for k in sorted(compromised)])[:2000]
+        att_y = torch.cat([ys[k] for k in sorted(compromised)])[:2000]
+    else:
+        att_x = att_y = None
+
     model = model.to(device)
-    model.eval()
-    criterion = nn.CrossEntropyLoss()
-    total_loss = 0.0
-    total_correct = 0
-    total = 0
-    with torch.no_grad():
-        for x, y in data_loader:
-            x = x.to(device)
-            y = y.to(device)
-            logits = model(x)
-            loss = criterion(logits, y)
-            total_loss += loss.item() * x.size(0)
-            total_correct += (logits.argmax(dim=1) == y).sum().item()
-            total += x.size(0)
-    return {
-        "loss": total_loss / max(total, 1),
-        "accuracy": total_correct / max(total, 1),
-    }
+    global_vec = flatten_params(model).to(device)
+    prev_global_vec: Optional[torch.Tensor] = None
+    fedpdr = FedPDR(fedpdr_cfg) if defense in ("fedpdr", "fedpdr_norecovery") else None
 
-
-def evaluate_targeted_asr(model: nn.Module, data_loader: DataLoader, device: torch.device, source_label: int, target_label: int) -> float:
-    model = model.to(device)
-    model.eval()
-    total_source = 0
-    success = 0
-    with torch.no_grad():
-        for x, y in data_loader:
-            mask = (y == source_label)
-            if mask.sum().item() == 0:
-                continue
-            x_src = x[mask].to(device)
-            logits = model(x_src)
-            preds = logits.argmax(dim=1).cpu()
-            success += (preds == target_label).sum().item()
-            total_source += x_src.size(0)
-    return success / max(total_source, 1)
-
-
-def select_clients(num_clients: int, fraction: float, rng: random.Random) -> List[int]:
-    m = max(1, int(num_clients * fraction))
-    return rng.sample(list(range(num_clients)), m)
-
-
-def run_federated_training(
-    global_model: nn.Module,
-    client_loaders: Dict[int, DataLoader],
-    test_loader: DataLoader,
-    fedpdr: FedPDRDefense,
-    device: torch.device,
-    rounds: int,
-    client_fraction: float,
-    local_epochs: int,
-    lr: float,
-    optimizer_name: str,
-    malicious_ratio: float = 0.0,
-    attack_cfg: Optional[Dict] = None,
-    seed: int = 42,
-    targeted_eval_cfg: Optional[Dict] = None,
-) -> List[Dict[str, Any]]:
-    rng = random.Random(seed)
-    num_clients = len(client_loaders)
     history: List[Dict[str, Any]] = []
+    t0 = time.time()
+    for t in range(rounds):
+        selected = rng.choice(N, size=clients_per_round, replace=False).tolist()
+        active = attacker.active(t, attack_start, attack_end)
+        mal_selected = [k for k in selected if k in compromised] if active else []
 
-    for rnd in range(rounds):
-        selected_clients = select_clients(num_clients, client_fraction, rng)
-        num_malicious = int(len(selected_clients) * malicious_ratio)
-        malicious_clients = set(rng.sample(selected_clients, num_malicious)) if num_malicious > 0 else set()
+        benign_updates, mal_benign_updates, data_poisoned_updates = [], [], []
+        for k in selected:
+            is_mal = k in mal_selected
+            poison = attacker.poison_fn(trigger, compromised_rank[k]) if (is_mal and attack in BACKDOOR_ATTACKS) else None
+            y_k = ys_ulf[k] if (is_mal and attack == "ulf") else ys[k]
+            upd = local_update(model, global_vec, xs[k], y_k, local_epochs, lr, batch_size, device,
+                               momentum=momentum, poison_fn=poison, generator=torch_gen)
+            if not is_mal:
+                benign_updates.append(upd)
+            elif attack in MODEL_ATTACKS:
+                mal_benign_updates.append(upd)                     # attacker's own honest update
+            else:
+                data_poisoned_updates.append(attacker.post_train(upd))  # DBA / ULF / Scaling
 
-        local_models: List[nn.Module] = []
-        client_ids: List[int] = []
-        for cid in selected_clients:
-            local_attack = attack_cfg if cid in malicious_clients else None
-            local_model = train_one_client(
-                global_model=global_model,
-                train_loader=client_loaders[cid],
-                device=device,
-                local_epochs=local_epochs,
-                lr=lr,
-                optimizer_name=optimizer_name,
-                attack=local_attack,
-            )
-            local_models.append(local_model)
-            client_ids.append(cid)
+        malicious_updates: List[torch.Tensor] = list(data_poisoned_updates)
+        if active and attack in MODEL_ATTACKS and (mal_selected or attacker.num_fake > 0):
+            d = global_vec.numel()
+            B = torch.stack(mal_benign_updates) if mal_benign_updates else torch.zeros(0, d, device=device)
+            ctx = AttackContext(t, global_vec, prev_global_vec, B, len(mal_selected), model, device,
+                                att_x, att_y, defense=fedpdr)
+            if attack in ("poisonedfl", "dapoisonedfl") and not mal_selected:
+                crafted = []
+            else:
+                crafted = attacker.craft(ctx)
+            malicious_updates.extend(crafted)
 
-        round_output: FedPDRRoundOutput = fedpdr.defend_from_local_states(
-            global_state=global_model.state_dict(),
-            client_local_states=[m.state_dict() for m in local_models],
-            client_ids=client_ids,
-        )
-        global_model.load_state_dict(round_output.new_global_state)
+        U = torch.stack(benign_updates + malicious_updates)
+        is_malicious = [False] * len(benign_updates) + [True] * len(malicious_updates)
 
-        metrics = evaluate_model(global_model, test_loader, device)
-        record: Dict[str, Any] = {
-            "round": rnd + 1,
-            "loss": metrics["loss"],
-            "accuracy": metrics["accuracy"],
-            "recovery_applied": round_output.recovery_applied,
-            "global_deviation": round_output.global_deviation,
-            "selected_clients": selected_clients,
-            "malicious_clients": sorted(list(malicious_clients)),
-            "retained_client_ids": round_output.retained_client_ids,
-            "client_scores": [cs.__dict__ for cs in round_output.client_scores],
-        }
-        if targeted_eval_cfg is not None:
-            record["asr"] = evaluate_targeted_asr(
-                global_model,
-                test_loader,
-                device,
-                source_label=targeted_eval_cfg["source_label"],
-                target_label=targeted_eval_cfg["target_label"],
-            )
-        history.append(record)
-        print(
-            f"Round {rnd+1:03d} | acc={record['accuracy']:.4f} | loss={record['loss']:.4f} | "
-            f"dev={record['global_deviation']:.4f} | recovery={record['recovery_applied']}"
-        )
-    return history
+        if fedpdr is not None:
+            agg = fedpdr.aggregate(U)
+        elif defense == "fedavg":
+            agg = aggregators.fedavg(U)
+        elif defense == "median":
+            agg = aggregators.median(U)
+        elif defense == "trimmed_mean":
+            agg = aggregators.trimmed_mean(U)
+        elif defense == "krum":
+            agg = aggregators.krum(U, num_byzantine=len(malicious_updates))
+        else:
+            raise ValueError(f"unknown defense {defense}")
+
+        prev_global_vec = global_vec
+        global_vec = global_vec + server_lr * agg
+
+        rec: Dict[str, Any] = {"round": t, "attack_active": active,
+                               "num_updates": len(is_malicious), "num_malicious": sum(is_malicious)}
+        if fedpdr is not None and fedpdr.last_log is not None:
+            lg = fedpdr.last_log
+            w = lg.weights or [0.0] * len(is_malicious)
+            rec.update(mode=lg.mode, recovery_applied=lg.recovery_applied,
+                       global_deviation=lg.global_deviation, gamma_t=lg.gamma_t,
+                       retained=lg.num_retained,
+                       retained_malicious_weight=float(sum(wi for wi, m in zip(w, is_malicious) if m)))
+        if (t + 1) % eval_every == 0 or t == rounds - 1:
+            rec["tacc"] = test_accuracy(model, global_vec, bundle.x_test, bundle.y_test, device)
+            if trigger is not None:
+                rec["asr"] = attack_success_rate(model, global_vec, bundle.x_test, bundle.y_test, trigger,
+                                                 ATTACKS[attack]["target_class"], device)
+            log_fn(f"round {t + 1:5d} | TACC {rec['tacc']:.4f}"
+                   + (f" | ASR {rec['asr']:.4f}" if "asr" in rec else "")
+                   + (f" | recovery {rec.get('recovery_applied')}" if fedpdr is not None else "")
+                   + f" | {time.time() - t0:.1f}s")
+        history.append(rec)
+
+    return {"history": history, "final_params": global_vec.cpu(),
+            "num_compromised": num_compromised, "num_fake": attacker.num_fake}

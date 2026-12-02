@@ -1,261 +1,153 @@
+"""FedPDR: poisoning detection, reliability-weighted aggregation, and recovery.
+
+Implements Section 3 of the manuscript and Algorithms 1-2:
+
+* Round t = 0: geometric-median bootstrap,
+      Delta_hat^0 = GeoMed(U^0),  Delta_tilde^0 = Delta_hat^0            (Eq. 9)
+* Round t >= 1:
+      reference  Delta_hat^t = mean of the last min(t, H) corrected updates  (Eqs. 10-11)
+      C_k = cos(Delta_k, Delta_hat),  D_k = ||Delta_k - Delta_hat||          (Eqs. 12-13)
+      R_k = [C_k]_+ * exp(-lambda * D_k)                                     (Eq. 14)
+      alpha_k = R_k if R_k >= tau else 0, normalized over I^t                (Eqs. 15-16)
+      Delta^t = sum_k alpha_k Delta_k                                        (Eq. 17)
+      G^t = ||Delta^t - Delta_hat^t||                                        (Eq. 18)
+      gamma^t = gamma * mean(||Delta_tilde^{t-i}||, i = 1..min(t, H))        (Eq. 19)
+      Delta_tilde^t = (1-beta) Delta^t + beta Delta_hat^t  if G^t > gamma^t   (Eq. 20)
+                    = Delta^t                              otherwise          (Eq. 21)
+* Fallbacks: if ||Delta_hat^t|| = 0, or no update passes tau, the server uses
+  Delta_tilde^t = GeoMed(U^t) for that round.
+
+All updates are flat 1-D tensors (see utils.flatten_params).
+"""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from collections import deque
-from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple, Union
-import math
+from dataclasses import dataclass, field
+from typing import Deque, List, Optional, Sequence
 
 import torch
 from torch import Tensor
 
-StateDict = Mapping[str, Tensor]
+
+def geometric_median(points: Tensor, max_iter: int = 100, tol: float = 1e-6,
+                     eps: float = 1e-8) -> Tensor:
+    """Weiszfeld's algorithm for argmin_v sum_i ||points_i - v||_2.
+
+    points: tensor of shape (n, d).
+    """
+    if points.dim() != 2 or points.shape[0] == 0:
+        raise ValueError("points must have shape (n, d) with n >= 1")
+    if points.shape[0] == 1:
+        return points[0].clone()
+    median = points.mean(dim=0)
+    for _ in range(max_iter):
+        dist = torch.norm(points - median, dim=1).clamp_min(eps)
+        weights = 1.0 / dist
+        new_median = (weights[:, None] * points).sum(dim=0) / weights.sum()
+        if torch.norm(new_median - median) <= tol * max(1.0, torch.norm(median).item()):
+            median = new_median
+            break
+        median = new_median
+    return median
 
 
 @dataclass
 class FedPDRConfig:
-    history_size: int = 5
-    lambda_dev: float = 1.0
-    detection_threshold: float = 0.05
-    recovery_threshold: float = 1.25
-    recovery_beta: float = 0.5
+    H: int = 5              # history window
+    lam: float = 0.5        # deviation sensitivity (lambda)
+    tau: float = 0.5        # detection threshold
+    gamma: float = 0.05     # recovery-threshold multiplier
+    beta: float = 0.5       # recovery coefficient
     eps: float = 1e-12
-    device: Union[str, torch.device] = "cpu"
-    dtype: torch.dtype = torch.float32
-    ignore_non_trainable: bool = True
-    adaptive_recovery_threshold: bool = True
-    clamp_negative_consistency: bool = True
-    min_retained_clients: int = 2
-    fallback_topk: int = 2
-    normalize_weights: bool = True
 
 
 @dataclass
-class ClientScore:
-    client_id: Any
-    consistency: float
-    deviation: float
-    reliability: float
-    weight: float
+class RoundLog:
+    round: int
+    mode: str                         # "bootstrap" | "fedpdr" | "geomed_fallback"
+    reliability: List[float] = field(default_factory=list)
+    weights: List[float] = field(default_factory=list)
+    num_retained: int = 0
+    global_deviation: Optional[float] = None   # G^t
+    gamma_t: Optional[float] = None            # adaptive recovery threshold
+    recovery_applied: bool = False
 
 
-@dataclass
-class FedPDRRoundOutput:
-    new_global_state: Dict[str, Tensor]
-    aggregated_update_vector: Tensor
-    corrected_update_vector: Tensor
-    historical_reference_vector: Tensor
-    global_deviation: float
-    recovery_applied: bool
-    client_scores: List[ClientScore] = field(default_factory=list)
-    retained_client_ids: List[Any] = field(default_factory=list)
+class FedPDR:
+    """Server-side FedPDR defense. Call `aggregate` once per round."""
 
+    def __init__(self, cfg: FedPDRConfig):
+        if cfg.H < 1:
+            raise ValueError("H must be >= 1")
+        if not 0.0 <= cfg.beta <= 1.0:
+            raise ValueError("beta must lie in [0, 1]")
+        self.cfg = cfg
+        self.history: Deque[Tensor] = deque(maxlen=cfg.H)  # corrected updates
+        self.t = 0
+        self.last_log: Optional[RoundLog] = None
 
-def _is_float_tensor(x: Tensor) -> bool:
-    return torch.is_floating_point(x)
-
-
-def _filter_state_dict(state_dict: StateDict, ignore_non_trainable: bool = True) -> Dict[str, Tensor]:
-    filtered: Dict[str, Tensor] = {}
-    for k, v in state_dict.items():
-        if not isinstance(v, Tensor):
-            continue
-        if ignore_non_trainable and not _is_float_tensor(v):
-            continue
-        filtered[k] = v.detach().clone()
-    return filtered
-
-
-def flatten_state_dict(
-    state_dict: StateDict,
-    keys: Optional[Sequence[str]] = None,
-    device: Union[str, torch.device] = "cpu",
-    dtype: torch.dtype = torch.float32,
-    ignore_non_trainable: bool = True,
-) -> Tuple[Tensor, List[str], List[torch.Size]]:
-    sd = _filter_state_dict(state_dict, ignore_non_trainable=ignore_non_trainable)
-    used_keys = list(sd.keys()) if keys is None else [k for k in keys if k in sd]
-    if len(used_keys) == 0:
-        raise ValueError("No valid floating-point tensors found in state_dict.")
-    flat_parts: List[Tensor] = []
-    shapes: List[torch.Size] = []
-    for k in used_keys:
-        t = sd[k].to(device=device, dtype=dtype).contiguous()
-        shapes.append(t.shape)
-        flat_parts.append(t.view(-1))
-    return torch.cat(flat_parts, dim=0), used_keys, shapes
-
-
-def unflatten_vector_to_state_dict(
-    vector: Tensor,
-    reference_state_dict: StateDict,
-    keys: Sequence[str],
-    shapes: Sequence[torch.Size],
-) -> Dict[str, Tensor]:
-    out: Dict[str, Tensor] = {k: v.detach().clone() for k, v in reference_state_dict.items()}
-    pointer = 0
-    for k, shape in zip(keys, shapes):
-        numel = math.prod(shape)
-        chunk = vector[pointer:pointer + numel].view(shape)
-        out[k] = chunk.to(device=reference_state_dict[k].device, dtype=reference_state_dict[k].dtype).clone()
-        pointer += numel
-    if pointer != vector.numel():
-        raise ValueError(f"Unflattening mismatch: consumed {pointer}, vector has {vector.numel()}.")
-    return out
-
-
-def apply_update_to_state_dict(global_state: StateDict, update_vector: Tensor, keys: Sequence[str], shapes: Sequence[torch.Size]) -> Dict[str, Tensor]:
-    global_vec, _, _ = flatten_state_dict(
-        global_state, keys=keys, device=update_vector.device, dtype=update_vector.dtype, ignore_non_trainable=True
-    )
-    new_vec = global_vec + update_vector
-    return unflatten_vector_to_state_dict(new_vec, global_state, keys, shapes)
-
-
-class FedPDRDefense:
-    def __init__(self, config: FedPDRConfig):
-        self.cfg = config
-        self.history: Deque[Tensor] = deque(maxlen=config.history_size)
-        self.keys: Optional[List[str]] = None
-        self.shapes: Optional[List[torch.Size]] = None
-
-    def reset(self) -> None:
-        self.history.clear()
-        self.keys = None
-        self.shapes = None
-
-    def _ensure_structure_from_global_state(self, global_state: StateDict) -> None:
-        if self.keys is None or self.shapes is None:
-            _, self.keys, self.shapes = flatten_state_dict(
-                global_state, device=self.cfg.device, dtype=self.cfg.dtype, ignore_non_trainable=self.cfg.ignore_non_trainable
-            )
-
-    def _flatten_update_from_local_and_global(self, local_state: StateDict, global_state: StateDict) -> Tensor:
-        self._ensure_structure_from_global_state(global_state)
-        assert self.keys is not None
-        local_vec, _, _ = flatten_state_dict(local_state, keys=self.keys, device=self.cfg.device, dtype=self.cfg.dtype, ignore_non_trainable=self.cfg.ignore_non_trainable)
-        global_vec, _, _ = flatten_state_dict(global_state, keys=self.keys, device=self.cfg.device, dtype=self.cfg.dtype, ignore_non_trainable=self.cfg.ignore_non_trainable)
-        return local_vec - global_vec
-
-    def _build_reference(self) -> Tensor:
-        assert self.shapes is not None
-        total_dim = sum(math.prod(s) for s in self.shapes)
+    # ----------------------------------------------------------------- state
+    def reference(self) -> Optional[Tensor]:
+        """Historical reference Delta_hat^t (Eqs. 10-11); None before round 1."""
         if len(self.history) == 0:
-            return torch.zeros(total_dim, device=self.cfg.device, dtype=self.cfg.dtype)
-        return torch.stack(list(self.history), dim=0).mean(dim=0)
+            return None
+        return torch.stack(list(self.history)).mean(dim=0)
 
-    def _compute_consistency(self, update: Tensor, reference: Tensor) -> Tensor:
+    def adaptive_gamma(self) -> float:
+        """gamma^t = gamma * mean norm of the corrected updates in the window (Eq. 19)."""
+        norms = [torch.norm(u).item() for u in self.history]
+        return self.cfg.gamma * (sum(norms) / len(norms))
+
+    # ---------------------------------------------------------------- scores
+    def reliability_scores(self, updates: Tensor, reference: Tensor) -> Tensor:
+        """R_k = [C_k]_+ exp(-lambda D_k); updates with zero norm get R_k = 0."""
         ref_norm = torch.norm(reference)
-        upd_norm = torch.norm(update)
-        if ref_norm <= self.cfg.eps or upd_norm <= self.cfg.eps:
-            return torch.tensor(1.0, device=update.device, dtype=update.dtype)
-        cos = torch.dot(update, reference) / (upd_norm * ref_norm + self.cfg.eps)
-        if self.cfg.clamp_negative_consistency:
-            cos = torch.clamp(cos, min=0.0)
-        return cos
+        upd_norm = torch.norm(updates, dim=1)
+        cos = (updates @ reference) / (upd_norm * ref_norm).clamp_min(self.cfg.eps)
+        cos = torch.where(upd_norm > self.cfg.eps, cos, torch.zeros_like(cos))
+        dev = torch.norm(updates - reference[None, :], dim=1)
+        return cos.clamp_min(0.0) * torch.exp(-self.cfg.lam * dev)
 
-    def _compute_reliability(self, update: Tensor, reference: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
-        consistency = self._compute_consistency(update, reference)
-        deviation = torch.norm(update - reference)
-        reliability = consistency * torch.exp(-self.cfg.lambda_dev * deviation)
-        return consistency, deviation, reliability
+    # ------------------------------------------------------------- aggregate
+    def aggregate(self, updates: Sequence[Tensor] | Tensor) -> Tensor:
+        """Return the corrected global update Delta_tilde^t for the received updates U^t."""
+        U = updates if isinstance(updates, Tensor) else torch.stack(list(updates))
+        if U.dim() != 2 or U.shape[0] == 0:
+            raise ValueError("updates must be a non-empty (n, d) tensor or list of 1-D tensors")
 
-    def _adaptive_recovery_gamma(self) -> float:
-        if len(self.history) == 0:
-            return self.cfg.recovery_threshold
-        norms = torch.tensor([torch.norm(u).item() for u in self.history], device=self.cfg.device, dtype=self.cfg.dtype)
-        return self.cfg.recovery_threshold * max(torch.mean(norms).item(), self.cfg.eps)
+        reference = self.reference()
 
-    def defend_from_local_states(self, global_state: StateDict, client_local_states: Sequence[StateDict], client_ids: Optional[Sequence[Any]] = None) -> FedPDRRoundOutput:
-        updates = [self._flatten_update_from_local_and_global(local_state, global_state) for local_state in client_local_states]
-        return self.defend_from_update_vectors(global_state, updates, client_ids)
+        # Round t = 0 (or a zero-norm reference): geometric-median bootstrap / fallback.
+        if reference is None or torch.norm(reference) <= self.cfg.eps:
+            corrected = geometric_median(U)
+            self.last_log = RoundLog(self.t, "bootstrap" if self.t == 0 else "geomed_fallback")
+            return self._finish(corrected)
 
-    def defend_from_update_vectors(self, global_state: StateDict, client_updates: Sequence[Tensor], client_ids: Optional[Sequence[Any]] = None) -> FedPDRRoundOutput:
-        self._ensure_structure_from_global_state(global_state)
-        assert self.keys is not None and self.shapes is not None
-        if len(client_updates) == 0:
-            raise ValueError("client_updates must contain at least one update vector.")
-        if client_ids is None:
-            client_ids = list(range(len(client_updates)))
-        if len(client_ids) != len(client_updates):
-            raise ValueError("client_ids and client_updates must have the same length.")
+        R = self.reliability_scores(U, reference)
+        w = torch.where(R >= self.cfg.tau, R, torch.zeros_like(R))
+        log = RoundLog(self.t, "fedpdr", R.tolist(), [], int((w > 0).sum().item()))
 
-        updates = [u.detach().to(device=self.cfg.device, dtype=self.cfg.dtype).clone() for u in client_updates]
-        reference = self._build_reference()
+        # No update passes the detection threshold: GeoMed fallback.
+        if w.sum() <= self.cfg.eps:
+            log.mode = "geomed_fallback"
+            log.weights = [0.0] * len(R)
+            self.last_log = log
+            return self._finish(geometric_median(U))
 
-        raw_scores: List[Tuple[Any, Tensor, Tensor, Tensor]] = []
-        for cid, update in zip(client_ids, updates):
-            if torch.norm(reference) <= self.cfg.eps:
-                c = torch.tensor(1.0, device=self.cfg.device, dtype=self.cfg.dtype)
-                d = torch.tensor(0.0, device=self.cfg.device, dtype=self.cfg.dtype)
-                r = torch.tensor(1.0, device=self.cfg.device, dtype=self.cfg.dtype)
-            else:
-                c, d, r = self._compute_reliability(update, reference)
-            raw_scores.append((cid, c, d, r))
+        alpha = w / w.sum()                               # Eq. 16
+        aggregated = (alpha[:, None] * U).sum(dim=0)      # Eq. 17
+        G = torch.norm(aggregated - reference).item()     # Eq. 18
+        gamma_t = self.adaptive_gamma()                   # Eq. 19
+        if self.cfg.beta > 0 and G > gamma_t:             # Eq. 20 (beta = 0 disables recovery)
+            corrected = (1.0 - self.cfg.beta) * aggregated + self.cfg.beta * reference
+            log.recovery_applied = True
+        else:                                             # Eq. 21
+            corrected = aggregated
+        log.weights, log.global_deviation, log.gamma_t = alpha.tolist(), G, gamma_t
+        self.last_log = log
+        return self._finish(corrected)
 
-        weights: List[float] = []
-        client_scores: List[ClientScore] = []
-        for cid, c, d, r in raw_scores:
-            w = float(r.item()) if float(r.item()) >= self.cfg.detection_threshold else 0.0
-            weights.append(w)
-            client_scores.append(ClientScore(cid, float(c.item()), float(d.item()), float(r.item()), w))
-
-        retained_count = sum(1 for w in weights if w > 0.0)
-        if retained_count < self.cfg.min_retained_clients:
-            topk = min(self.cfg.fallback_topk, len(weights))
-            sorted_idx = sorted(range(len(client_scores)), key=lambda i: client_scores[i].reliability, reverse=True)[:topk]
-            new_weights = [0.0] * len(weights)
-            for i in sorted_idx:
-                new_weights[i] = max(client_scores[i].reliability, self.cfg.eps)
-            weights = new_weights
-            for i, cs in enumerate(client_scores):
-                cs.weight = weights[i]
-
-        weight_tensor = torch.tensor(weights, device=self.cfg.device, dtype=self.cfg.dtype)
-        if self.cfg.normalize_weights:
-            denom = torch.sum(weight_tensor)
-            if denom <= self.cfg.eps:
-                weight_tensor = torch.ones_like(weight_tensor) / len(weight_tensor)
-            else:
-                weight_tensor = weight_tensor / denom
-        else:
-            if torch.sum(weight_tensor) <= self.cfg.eps:
-                weight_tensor = torch.ones_like(weight_tensor) / len(weight_tensor)
-        for i, cs in enumerate(client_scores):
-            cs.weight = float(weight_tensor[i].item())
-
-        aggregated_update = torch.zeros_like(updates[0])
-        for alpha, update in zip(weight_tensor, updates):
-            aggregated_update = aggregated_update + alpha * update
-
-        if self.cfg.adaptive_recovery_threshold:
-            gamma = self._adaptive_recovery_gamma()
-        else:
-            gamma = self.cfg.recovery_threshold
-
-        if torch.norm(reference) <= self.cfg.eps:
-            corrected_update = aggregated_update.clone()
-            global_deviation = 0.0
-            recovery_applied = False
-        else:
-            global_deviation = float(torch.norm(aggregated_update - reference).item())
-            if global_deviation > gamma:
-                corrected_update = (1.0 - self.cfg.recovery_beta) * aggregated_update + self.cfg.recovery_beta * reference
-                recovery_applied = True
-            else:
-                corrected_update = aggregated_update.clone()
-                recovery_applied = False
-
-        self.history.append(corrected_update.detach().clone())
-        new_global_state = apply_update_to_state_dict(global_state, corrected_update, self.keys, self.shapes)
-        retained_client_ids = [cs.client_id for cs in client_scores if cs.weight > 0.0]
-
-        return FedPDRRoundOutput(
-            new_global_state=new_global_state,
-            aggregated_update_vector=aggregated_update,
-            corrected_update_vector=corrected_update,
-            historical_reference_vector=reference,
-            global_deviation=global_deviation,
-            recovery_applied=recovery_applied,
-            client_scores=client_scores,
-            retained_client_ids=retained_client_ids,
-        )
+    def _finish(self, corrected: Tensor) -> Tensor:
+        self.history.append(corrected.detach().clone())
+        self.t += 1
+        return corrected

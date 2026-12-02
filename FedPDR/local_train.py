@@ -1,95 +1,49 @@
+"""Local client training. Returns the flat model update Delta_k^t = w_k^t - w^t."""
 from __future__ import annotations
 
-from copy import deepcopy
-from typing import Dict, Optional
+from typing import Callable, Optional, Tuple
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+import torch.nn.functional as F
+
+from utils import flatten_params, load_flat_params
+
+PoisonFn = Callable[[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
 
 
-def train_one_client(
-    global_model: nn.Module,
-    train_loader: DataLoader,
-    device: torch.device,
-    local_epochs: int = 1,
-    lr: float = 0.01,
-    optimizer_name: str = "sgd",
-    momentum: float = 0.9,
-    weight_decay: float = 0.0,
-    attack: Optional[Dict] = None,
-) -> nn.Module:
-    """
-    Local client training with optional poisoning.
-
-    Supported attacks
-    -----------------
-    None
-    {'type': 'sign_flip', 'scale': 5.0}
-    {'type': 'gaussian_noise', 'std': 0.1}
-    {'type': 'model_replacement', 'scale': 5.0}
-    {'type': 'targeted_label_flip', 'source_label': 1, 'target_label': 7}
-    """
-    model = deepcopy(global_model).to(device)
+def local_update(model: nn.Module, global_vec: torch.Tensor, x: torch.Tensor, y: torch.Tensor,
+                 epochs: int, lr: float, batch_size: int, device: torch.device,
+                 momentum: float = 0.0, poison_fn: Optional[PoisonFn] = None,
+                 generator: Optional[torch.Generator] = None) -> torch.Tensor:
+    """Train `model` (initialised to `global_vec`) on (x, y) with SGD; return w_k - w."""
+    load_flat_params(model, global_vec)
     model.train()
-    criterion = nn.CrossEntropyLoss()
-
-    if optimizer_name.lower() == "adam":
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
-    else:
-        optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay)
-
-    attack_type = None if attack is None else attack.get("type", None)
-    source_label = None if attack is None else attack.get("source_label", None)
-    target_label = None if attack is None else attack.get("target_label", None)
-
-    for _ in range(local_epochs):
-        for x, y in train_loader:
-            x = x.to(device)
-            y = y.to(device)
-            if attack_type == "targeted_label_flip":
-                if source_label is not None and target_label is not None:
-                    y = torch.where(y == source_label, torch.full_like(y, target_label), y)
-            optimizer.zero_grad()
-            logits = model(x)
-            loss = criterion(logits, y)
-            loss.backward()
-            optimizer.step()
-
-    if attack_type is not None:
-        _apply_post_training_attack(model, global_model, attack, device)
-    return model.cpu()
+    opt = torch.optim.SGD(model.parameters(), lr=lr, momentum=momentum)
+    n = x.shape[0]
+    for _ in range(epochs):
+        perm = torch.randperm(n, generator=generator)
+        for i in range(0, n, batch_size):
+            idx = perm[i:i + batch_size]
+            xb, yb = x[idx], y[idx]
+            if poison_fn is not None:
+                xb, yb = poison_fn(xb, yb)
+            xb, yb = xb.to(device, non_blocking=True), yb.to(device, non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            F.cross_entropy(model(xb), yb).backward()
+            opt.step()
+    return flatten_params(model) - global_vec
 
 
-def _apply_post_training_attack(local_model: nn.Module, global_model: nn.Module, attack: Dict, device: torch.device) -> None:
-    attack_type = attack.get("type", None)
-    if attack_type is None:
-        return
-    local_sd = local_model.state_dict()
-    global_sd = global_model.state_dict()
-
-    if attack_type == "sign_flip":
-        scale = float(attack.get("scale", 5.0))
-        for k in local_sd:
-            if torch.is_floating_point(local_sd[k]):
-                update = local_sd[k] - global_sd[k].cpu()
-                local_sd[k] = global_sd[k].cpu() - scale * update
-
-    elif attack_type == "gaussian_noise":
-        std = float(attack.get("std", 0.05))
-        for k in local_sd:
-            if torch.is_floating_point(local_sd[k]):
-                noise = torch.randn_like(local_sd[k]) * std
-                local_sd[k] = local_sd[k] + noise
-
-    elif attack_type == "model_replacement":
-        scale = float(attack.get("scale", 5.0))
-        for k in local_sd:
-            if torch.is_floating_point(local_sd[k]):
-                update = local_sd[k] - global_sd[k].cpu()
-                local_sd[k] = global_sd[k].cpu() + scale * update
-
-    else:
-        raise ValueError(f"Unsupported attack type: {attack_type}")
-
-    local_model.load_state_dict(local_sd)
+@torch.no_grad()
+def loss_at(model: nn.Module, vec: torch.Tensor, x: torch.Tensor, y: torch.Tensor,
+            device: torch.device, batch_size: int = 512) -> float:
+    """Average cross-entropy of the model with parameters `vec` on (x, y)."""
+    load_flat_params(model, vec)
+    model.eval()
+    total, n = 0.0, 0
+    for i in range(0, x.shape[0], batch_size):
+        xb, yb = x[i:i + batch_size].to(device), y[i:i + batch_size].to(device)
+        total += F.cross_entropy(model(xb), yb, reduction="sum").item()
+        n += xb.shape[0]
+    return total / max(n, 1)
